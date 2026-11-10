@@ -19,11 +19,13 @@ const { handleFacebookCallback } = require("./facebookAuth");
 const { handleTikTokStart, handleTikTokCallback, handleTikTokStatus } = require("./tiktokAuth");
 const { classifyPrompt } = require("./safety/topicClassifier");
 const { llmIntentCheck } = require("./safety/intentClassifier");
-const { isEntitledToPro, parseCookies, computeDeviceFingerprint, enforceDeviceCap, shouldEnforceDeviceCap, effectivePlan } = require("./creatorAccess");
+const { parseCookies, computeDeviceFingerprint, enforceDeviceCap, shouldEnforceDeviceCap, buildCreatorGrant, buildPlanStatus, PLAN_STATUS_COLUMNS, appendAuditLog } = require("./creatorAccess");
 const { goalLabelForProgram, assessmentTypeForProgram, questionsForType } = require("./lib/goalLabels");
 const { computeStreaks, buildHeatmap, shouldOfferReassessment } = require("./lib/streaks");
 const { STEM, ANSWER_SCALE, ATTRIBUTION, itemsForInstrument, scoreAssessment, severityBand } = require("./lib/clinicalAssessments");
-const { suppressBucket, computeOutcomeStats } = require("./lib/reportingMetrics");
+const { MIN_COHORT, suppressBucket, computeOutcomeStats, groupScoresByUser, computePilotEngagement } = require("./lib/reportingMetrics");
+const { normalizePilotCode, evaluatePilotRedemption } = require("./lib/pilotCohorts");
+const { renderPilotReport } = require("./lib/pilotReport");
 const { buildSessionAudioPaths } = require("./lib/accountDeletion");
 
 const supabase = createClient(
@@ -584,6 +586,24 @@ const generateLimiter = rateLimit({
   handler: (_req, res) => {
     res.status(429).json({ success: false, error: "You've generated a lot of sessions recently. Please try again in an hour." });
   },
+});
+
+// Pilot codes are short and guessable. Per-IP before auth (cheap accounts
+// can't multiply attempts from one machine), then per-account after.
+const pilotRedeemIpLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, error: "rate_limited", message: "Too many attempts. Please try again in an hour." },
+});
+const pilotRedeemLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.user.id, // mounted after requireAuth
+  message: { success: false, error: "rate_limited", message: "Too many attempts. Please try again in an hour." },
 });
 
 // ─── ROUTES ───────────────────────────────────────────────────────────────────
@@ -2335,11 +2355,9 @@ app.post("/auth/verify", requireAuth, async (req, res) => {
   try {
     const { data: profile } = await supabase
       .from("user_profiles")
-      .select("plan, subscription_status, current_period_end, is_subscriber, creator_access_tier, creator_access_active, creator_access_expires_at, creator_access_device_cap, creator_access_granted_at")
+      .select(PLAN_STATUS_COLUMNS)
       .eq("user_id", req.user.id)
       .single();
-
-    const entitled = isEntitledToPro(profile);
 
     // Device cap enforcement — only for capped creator grants (influencer/
     // creator accounts). Uncapped grants (org/clinic/pilot — see
@@ -2369,23 +2387,7 @@ app.post("/auth/verify", requireAuth, async (req, res) => {
       }
     }
 
-    res.json({
-      success:            true,
-      user_id:            req.user.id,
-      email:              req.user.email || null,
-      guest:              !req.user.email,
-      plan:               profile?.plan || null,
-      effective_plan:     effectivePlan(profile),
-      status:             profile?.subscription_status || "free",
-      is_subscriber:      profile?.is_subscriber || false,
-      is_entitled_to_pro: entitled,
-      current_period_end: profile?.current_period_end || null,
-      creator_access:     profile?.creator_access_tier ? {
-        tier:       profile.creator_access_tier,
-        expires_at: profile.creator_access_expires_at || null,
-        granted_at: profile.creator_access_granted_at || null,
-      } : null,
-    });
+    res.json(buildPlanStatus(req.user, profile));
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -2611,6 +2613,94 @@ app.get("/subscription-status", requireAuth, async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ─── PILOT COHORTS ───────────────────────────────────────────────────────────
+// Sponsor pilots (migrations/011_pilot_cohorts.sql). Redeeming a code tags the
+// account to the cohort — which is what scopes GET /admin/reporting/metrics?cohort=
+// — and writes a comped Pro grant from the cohort's access_days/device_cap.
+
+async function countPilotSeatsUsed(cohortId) {
+  const { count, error } = await supabase
+    .from("user_profiles")
+    .select("user_id", { count: "exact", head: true })
+    .eq("pilot_cohort_id", cohortId);
+  if (error) throw error;
+  return count || 0;
+}
+
+// POST /pilot/redeem { code } — returns the same plan status as /auth/verify.
+app.post("/pilot/redeem", pilotRedeemIpLimiter, requireAuth, pilotRedeemLimiter, async (req, res) => {
+  if (!req.user.email) {
+    return res.status(403).json({ success: false, error: "account_required", message: "Create an account to redeem a pilot code." });
+  }
+  const code = normalizePilotCode(req.body?.code);
+  try {
+    const { data: profile, error: profErr } = await supabase
+      .from("user_profiles")
+      .select(`user_id, pilot_cohort_id, creator_access_notes, ${PLAN_STATUS_COLUMNS}`)
+      .eq("user_id", req.user.id)
+      .maybeSingle();
+    if (profErr) throw profErr;
+    if (!profile) return res.status(404).json({ success: false, error: "no_profile", message: "Account not found." });
+
+    let cohort = null;
+    if (code) {
+      const { data, error } = await supabase.from("pilot_cohorts").select("*").eq("code", code).maybeSingle();
+      if (error) throw error;
+      cohort = data;
+    }
+    const seatsUsed = cohort ? await countPilotSeatsUsed(cohort.id) : 0;
+    const verdict = evaluatePilotRedemption({ cohort, seatsUsed, profile });
+    if (!verdict.ok) {
+      return res.status(verdict.status).json({ success: false, error: verdict.error, message: verdict.message });
+    }
+
+    const grant = buildCreatorGrant({
+      tier: "pro",
+      days: cohort.access_days,
+      deviceCap: cohort.device_cap,
+      notes: `pilot:${cohort.code}`,
+    });
+    // .is(null) guard: a double-submit can't tag the same account twice.
+    const { data: updated, error: updErr } = await supabase
+      .from("user_profiles")
+      .update({ pilot_cohort_id: cohort.id, ...grant })
+      .eq("user_id", req.user.id)
+      .is("pilot_cohort_id", null)
+      .select(PLAN_STATUS_COLUMNS)
+      .maybeSingle();
+    if (updErr) throw updErr;
+    if (!updated) {
+      return res.status(409).json({ success: false, error: "already_in_cohort", message: "Your account is already part of a pilot program." });
+    }
+
+    // The seat check above isn't atomic. If concurrent redemptions raced past
+    // the last seat, back this one out (restoring the prior grant exactly).
+    if (await countPilotSeatsUsed(cohort.id) > cohort.seat_limit) {
+      await supabase.from("user_profiles").update({
+        pilot_cohort_id:           null,
+        creator_access_tier:       profile.creator_access_tier,
+        creator_access_active:     profile.creator_access_active,
+        creator_access_granted_at: profile.creator_access_granted_at,
+        creator_access_expires_at: profile.creator_access_expires_at,
+        creator_access_device_cap: profile.creator_access_device_cap,
+        creator_access_notes:      profile.creator_access_notes,
+      }).eq("user_id", req.user.id);
+      return res.status(409).json({ success: false, error: "full", message: "All seats for this pilot have been claimed." });
+    }
+
+    await appendAuditLog(supabase, "pilot_code_redeemed", req.user.email, req.user.id, req.user.email, {
+      cohort_code: cohort.code,
+      expires_at:  grant.creator_access_expires_at,
+      device_cap:  grant.creator_access_device_cap,
+    }).catch((e) => console.error("[pilot/redeem] audit_log:", e.message));
+
+    res.json({ ...buildPlanStatus(req.user, updated), pilot: { code: cohort.code, name: cohort.name } });
+  } catch (err) {
+    console.error("[pilot/redeem] error:", err.message);
+    res.status(500).json({ success: false, error: "server_error", message: "Something went wrong. Please try again." });
   }
 });
 
@@ -3772,108 +3862,177 @@ app.get("/clinical-assessments/status", requireAuth, async (req, res) => {
   });
 });
 
-// GET /admin/reporting/metrics?start=&end=
-// Platform-wide aggregate outcomes/engagement report for EAP RFI responses
-// (see Discussions/code-prompts/eap-reporting-metrics-definitions.md).
+// GET /admin/reporting/metrics?start=&end=[&cohort=<pilot code>]
+// Aggregate outcomes/engagement report for EAP RFI responses and sponsor
+// pilots (see Discussions/code-prompts/eap-reporting-metrics-definitions.md).
 // Distinct from GET /admin/eap-report above — that endpoint predates the
 // clinical instruments and is left untouched.
 // Cohort sizes under 10 are suppressed (null/omitted) to avoid re-identifying
 // an individual's score change — see lib/reportingMetrics.js.
-app.get("/admin/reporting/metrics", requireAdmin, async (req, res) => {
-  const start = req.query.start || new Date(Date.now() - 90 * 86400000).toISOString().slice(0, 10);
-  const end   = req.query.end   || new Date().toISOString().slice(0, 10);
+
+const REPORT_PAGE_SIZE = 1000; // PostgREST's default max rows per request
+const REPORT_IN_CHUNK  = 150;  // user ids per .in() — keeps request URLs short
+
+// Every row for a reporting query, paging past the 1000-row cap. makeQuery
+// returns a fresh query builder. With scopeUserIds (a pilot cohort) the query
+// is restricted to those users, in chunks; null means platform-wide.
+async function fetchReportingRows(makeQuery, scopeUserIds) {
+  const idChunks = [];
+  if (scopeUserIds) {
+    const ids = [...scopeUserIds];
+    for (let i = 0; i < ids.length; i += REPORT_IN_CHUNK) idChunks.push(ids.slice(i, i + REPORT_IN_CHUNK));
+  } else {
+    idChunks.push(null);
+  }
+  const rows = [];
+  for (const ids of idChunks) {
+    for (let from = 0; ; from += REPORT_PAGE_SIZE) {
+      let q = makeQuery();
+      if (ids) q = q.in("user_id", ids);
+      const { data, error } = await q.range(from, from + REPORT_PAGE_SIZE - 1);
+      if (error) throw error;
+      rows.push(...(data || []));
+      if (!data || data.length < REPORT_PAGE_SIZE) break;
+    }
+  }
+  return rows;
+}
+
+// Returns null when cohortCode is given but matches no pilot cohort.
+// Scoped to a cohort, "identified" is every account tagged to it (whenever
+// they signed up) and the window defaults to the pilot's start → today (or
+// its end). Unscoped, behaviour is the original platform-wide report.
+async function buildReportingMetrics({ start, end, cohortCode }) {
+  let cohort = null;
+  let scopeUserIds = null;
+  if (cohortCode !== undefined) {
+    const code = normalizePilotCode(cohortCode);
+    if (!code) return null;
+    const { data, error } = await supabase.from("pilot_cohorts").select("*").eq("code", code).maybeSingle();
+    if (error) throw error;
+    if (!data) return null;
+    cohort = data;
+    const members = await fetchReportingRows(
+      () => supabase.from("user_profiles").select("user_id").eq("pilot_cohort_id", cohort.id),
+      null
+    );
+    scopeUserIds = new Set(members.map((m) => m.user_id));
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  if (!start) {
+    start = cohort ? cohort.starts_at.slice(0, 10) : new Date(Date.now() - 90 * 86400000).toISOString().slice(0, 10);
+  }
+  if (!end) {
+    end = cohort?.ends_at && cohort.ends_at.slice(0, 10) < today ? cohort.ends_at.slice(0, 10) : today;
+  }
   const startISO = start + "T00:00:00Z";
   const endISO   = end   + "T23:59:59Z";
 
-  try {
-    // ── Identified / participation / declined ─────────────────────────────────
-    // TODO: scope by employer_id once multi-tenant client model exists — see
-    // Discussions/code-prompts/eap-reporting-metrics-definitions.md, "Schema gap".
-    const { data: identified, error: idErr } = await supabase
-      .from("user_profiles")
-      .select("user_id")
-      .gte("created_at", startISO)
-      .lte("created_at", endISO);
-    if (idErr) throw idErr;
+  // ── Identified / participation / declined ─────────────────────────────────
+  let identifiedUserIds;
+  if (scopeUserIds) {
+    identifiedUserIds = [...scopeUserIds];
+  } else {
+    const identified = await fetchReportingRows(
+      () => supabase.from("user_profiles").select("user_id").gte("created_at", startISO).lte("created_at", endISO),
+      null
+    );
+    identifiedUserIds = identified.map((u) => u.user_id);
+  }
+  const totalIdentified = identifiedUserIds.length;
 
-    const identifiedUserIds = (identified || []).map((u) => u.user_id);
-    const totalIdentified = identifiedUserIds.length;
+  const windowSessions = await fetchReportingRows(
+    () => supabase.from("sessions").select("user_id, program, created_at").gte("created_at", startISO).lte("created_at", endISO),
+    scopeUserIds
+  );
 
-    const { data: windowSessions, error: sessErr } = await supabase
-      .from("sessions")
-      .select("user_id, program")
-      .gte("created_at", startISO)
-      .lte("created_at", endISO);
-    if (sessErr) throw sessErr;
+  const participatingUserIds = new Set(windowSessions.map((s) => s.user_id).filter(Boolean));
+  let totalParticipation = identifiedUserIds.filter((uid) => participatingUserIds.has(uid)).length;
+  let declinedParticipation = totalIdentified - totalParticipation;
+  // A pilot is a known, small group: "2 of 6 never opened it" is about people.
+  if (scopeUserIds && totalIdentified < MIN_COHORT) {
+    totalParticipation = null;
+    declinedParticipation = null;
+  }
 
-    const participatingUserIds = new Set((windowSessions || []).map((s) => s.user_id).filter(Boolean));
-    const totalParticipation = identifiedUserIds.filter((uid) => participatingUserIds.has(uid)).length;
-    const declinedParticipation = totalIdentified - totalParticipation;
+  // ── Engagement by program (presenting-issue proxy) ────────────────────────
+  const programCounts = new Map();
+  for (const s of windowSessions) {
+    const key = s.program || "unspecified";
+    programCounts.set(key, (programCounts.get(key) || 0) + 1);
+  }
+  const engagementByProgram = {};
+  for (const [program, count] of programCounts.entries()) {
+    engagementByProgram[program] = suppressBucket(count);
+  }
 
-    // ── Engagement by program (presenting-issue proxy) ────────────────────────
-    const programCounts = new Map();
-    for (const s of windowSessions || []) {
-      const key = s.program || "unspecified";
-      programCounts.set(key, (programCounts.get(key) || 0) + 1);
-    }
-    const engagementByProgram = {};
-    for (const [program, count] of programCounts.entries()) {
-      engagementByProgram[program] = suppressBucket(count);
-    }
+  // ── Outcomes: PHQ-8 / GAD-7 score change ───────────────────────────────────
+  // phq8 merges historical phq9 rows with new phq8 rows, scored on the
+  // comparable phq8_equivalent_score rather than raw total_score — see the
+  // same reasoning in GET /progress above. A window spanning the
+  // 2026-08-21 conversion date would otherwise show a phantom outcome
+  // shift purely from the instrument's max score shrinking 27 -> 24.
+  const assessmentRows = await fetchReportingRows(
+    () => supabase
+      .from("clinical_assessments")
+      .select("user_id, instrument, total_score, phq8_equivalent_score, taken_at")
+      .in("instrument", ["phq9", "phq8", "gad7"])
+      .gte("taken_at", startISO)
+      .lte("taken_at", endISO)
+      .order("taken_at", { ascending: true }),
+    scopeUserIds
+  );
+  const phqRows = assessmentRows.filter((r) => r.instrument === "phq9" || r.instrument === "phq8");
+  const gadRows = assessmentRows.filter((r) => r.instrument === "gad7");
+  const outcomes = {
+    phq8: computeOutcomeStats("phq8", groupScoresByUser(phqRows, "phq8_equivalent_score", scopeUserIds)),
+    gad7: computeOutcomeStats("gad7", groupScoresByUser(gadRows, "total_score", scopeUserIds)),
+  };
 
-    // ── Outcomes: PHQ-8 / GAD-7 score change ───────────────────────────────────
-    // phq8 merges historical phq9 rows with new phq8 rows, scored on the
-    // comparable phq8_equivalent_score rather than raw total_score — see the
-    // same reasoning in GET /progress above. A window spanning the
-    // 2026-08-21 conversion date would otherwise show a phantom outcome
-    // shift purely from the instrument's max score shrinking 27 -> 24.
-    const outcomes = {};
-    {
-      const { data: rows, error: caErr } = await supabase
-        .from("clinical_assessments")
-        .select("user_id, phq8_equivalent_score, taken_at")
-        .in("instrument", ["phq9", "phq8"])
-        .gte("taken_at", startISO)
-        .lte("taken_at", endISO)
-        .order("taken_at", { ascending: true });
-      if (caErr) throw caErr;
-
-      const byUser = new Map();
-      for (const r of rows || []) {
-        if (!byUser.has(r.user_id)) byUser.set(r.user_id, []);
-        byUser.get(r.user_id).push(r.phq8_equivalent_score);
-      }
-      outcomes.phq8 = computeOutcomeStats("phq8", [...byUser.values()]);
-    }
-    {
-      const { data: rows, error: caErr } = await supabase
-        .from("clinical_assessments")
-        .select("user_id, total_score, taken_at")
-        .eq("instrument", "gad7")
-        .gte("taken_at", startISO)
-        .lte("taken_at", endISO)
-        .order("taken_at", { ascending: true });
-      if (caErr) throw caErr;
-
-      const byUser = new Map();
-      for (const r of rows || []) {
-        if (!byUser.has(r.user_id)) byUser.set(r.user_id, []);
-        byUser.get(r.user_id).push(r.total_score);
-      }
-      outcomes.gad7 = computeOutcomeStats("gad7", [...byUser.values()]);
-    }
-
-    res.json({
-      period: { start, end },
-      total_identified: totalIdentified,
-      total_participation: totalParticipation,
-      declined_participation: declinedParticipation,
-      engagement_by_program: engagementByProgram,
-      outcomes,
+  const report = {
+    period: { start, end },
+    total_identified: totalIdentified,
+    total_participation: totalParticipation,
+    declined_participation: declinedParticipation,
+    engagement_by_program: engagementByProgram,
+    outcomes,
+  };
+  if (cohort) {
+    report.cohort = { code: cohort.code, name: cohort.name, sponsor_label: cohort.sponsor_label || null };
+    report.pilot = computePilotEngagement({
+      cohortUserIds: identifiedUserIds,
+      seatLimit: cohort.seat_limit,
+      sessions: windowSessions,
+      assessments: assessmentRows,
+      end: endISO,
     });
+  }
+  return report;
+}
+
+app.get("/admin/reporting/metrics", requireAdmin, async (req, res) => {
+  try {
+    const report = await buildReportingMetrics({ start: req.query.start, end: req.query.end, cohortCode: req.query.cohort });
+    if (!report) return res.status(404).json({ success: false, error: "Unknown pilot cohort code." });
+    res.json(report);
   } catch (err) {
     console.error("[admin/reporting/metrics] error:", err.message);
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// GET /admin/reporting/pilot/:code/report.html?start=&end=
+// One-page printable aggregate report to hand to a pilot's sponsor. Same
+// numbers and suppression as the JSON above; no per-person rows, no emails.
+app.get("/admin/reporting/pilot/:code/report.html", requireAdmin, async (req, res) => {
+  try {
+    const report = await buildReportingMetrics({ start: req.query.start, end: req.query.end, cohortCode: req.params.code });
+    if (!report) return res.status(404).type("text/plain").send("Unknown pilot cohort code.");
+    res.type("html").send(renderPilotReport(report));
+  } catch (err) {
+    console.error("[admin/reporting/pilot/report] error:", err.message);
+    res.status(500).type("text/plain").send("Report failed: " + err.message);
   }
 });
 

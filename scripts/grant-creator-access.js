@@ -18,6 +18,7 @@
 const path = require("path");
 require("dotenv").config({ path: path.join(__dirname, "../.env") });
 const { createClient } = require("@supabase/supabase-js");
+const { buildCreatorGrant } = require("../creatorAccess");
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
@@ -46,9 +47,9 @@ async function main() {
     deviceCap = 5;
   }
   const days = parseInt(daysArg || "90", 10);
-  const notes     = notesArr.join(" ")    || null;
-  const expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
-  const grantedAt = new Date().toISOString();
+  const notes = notesArr.join(" ") || null;
+  const grant = buildCreatorGrant({ tier, days, deviceCap, notes });
+  const expiresAt = grant.creator_access_expires_at;
 
   const { data: profile, error: lookupErr } = await supabase
     .from("user_profiles")
@@ -63,14 +64,7 @@ async function main() {
 
   const { error: updateErr } = await supabase
     .from("user_profiles")
-    .update({
-      creator_access_tier:       tier,
-      creator_access_active:     true,
-      creator_access_granted_at: grantedAt,
-      creator_access_expires_at: expiresAt,
-      creator_access_device_cap: deviceCap,
-      creator_access_notes:      notes,
-    })
+    .update(grant)
     .eq("email", email);
 
   if (updateErr) {
