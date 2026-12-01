@@ -413,7 +413,7 @@ function remuxMp3(inputBuffer) {
       return reject(e);
     }
     exec(
-      `ffmpeg -y -i "${inputPath}" -af "loudnorm=I=-16:LRA=11:TP=-1.5" -c:a libmp3lame -b:a 128k -f mp3 "${outputPath}"`,
+      `ffmpeg -y -i "${inputPath}" -af "loudnorm=I=-16:LRA=11:TP=-1.5" -ac 1 -ar 44100 -c:a libmp3lame -b:a 128k -f mp3 "${outputPath}"`,
       { timeout: 120000 },
       (err, _stdout, stderr) => {
         if (err) {
@@ -422,6 +422,12 @@ function remuxMp3(inputBuffer) {
           cleanup();
           const e = Object.assign(new Error(`ffmpeg re-mux failed: ${err.message}`), { code: "REMUX_FAILED", stderr });
           return reject(e);
+        }
+        // A successful exit can still hide dropped frames: mismatched MP3
+        // frames make the decoder skip data while ffmpeg exits 0.
+        const dropLines = (stderr || "").split("\n").filter(l => /Header missing|Error submitting packet/.test(l));
+        if (dropLines.length) {
+          console.warn(`[remux] WARNING: ${dropLines.length} decoder error lines (audio dropped). First: ${dropLines[0].trim()}`);
         }
         try {
           const remuxed = fs.readFileSync(outputPath);
@@ -529,17 +535,35 @@ function padAudioToTarget(inputBuffer, targetSeconds) {
   });
 }
 
+// Reads the channel mode from the first MPEG audio frame header (skipping any
+// ID3v2 tag). Used only for a diagnostic log line.
+function mp3ChannelMode(buf) {
+  let i = 0;
+  if (buf.length > 10 && buf.slice(0, 3).toString() === "ID3") {
+    i = 10 + (((buf[6] & 0x7f) << 21) | ((buf[7] & 0x7f) << 14) | ((buf[8] & 0x7f) << 7) | (buf[9] & 0x7f));
+  }
+  for (; i + 4 <= buf.length; i++) {
+    if (buf[i] === 0xff && (buf[i + 1] & 0xe0) === 0xe0 && (buf[i + 2] >> 4) !== 0 && (buf[i + 2] >> 4) !== 15) {
+      return ["stereo", "joint-stereo", "dual-channel", "mono"][buf[i + 3] >> 6];
+    }
+  }
+  return "unknown";
+}
+
 // ─── SILENT AUDIO BUFFER ─────────────────────────────────────────────────────
 // Generates N seconds of silent MP3 audio via ffmpeg's anullsrc, matching the
-// 44.1kHz/128kbps CBR format ElevenLabs returns (output_format: "mp3_44100_128"),
-// so the buffer concatenates cleanly with real speech chunks before remuxMp3()
-// re-encodes everything into one clean stream.
+// mono 44.1kHz/128kbps CBR format ElevenLabs returns (mp3_44100_128), so the
+// buffer concatenates cleanly with real speech chunks before remuxMp3()
+// re-encodes everything into one clean stream. It MUST be mono: stereo silence
+// frames mixed into a mono stream make ffmpeg's decoder drop data ("Header
+// missing"), which shrank a 5-minute session to ~2 minutes and erased the
+// countdown pauses.
 function generateSilenceBuffer(seconds) {
   return new Promise((resolve, reject) => {
     const tag = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const outputPath = path.join(os.tmpdir(), `mt_silence_${tag}.mp3`);
     exec(
-      `ffmpeg -y -f lavfi -i anullsrc=r=44100:cl=stereo -t ${seconds} -c:a libmp3lame -b:a 128k "${outputPath}"`,
+      `ffmpeg -y -f lavfi -i anullsrc=r=44100:cl=mono -t ${seconds} -c:a libmp3lame -b:a 128k "${outputPath}"`,
       { timeout: 30000 },
       (err) => {
         if (err) {
@@ -1126,6 +1150,7 @@ app.post("/generate-session", requireAuth, generateLimiter, async (req, res) => 
         console.log(`[SEGMENT ${i + 1}/${pauseSegments.length}${seg.pauseType ? ` pause=${seg.pauseType}(${pauseDurations[i].toFixed(1)}s)` : ""}] char_count=${seg.text.length} first_80_chars="${seg.text.slice(0, 80).replace(/\n/g, "\\n")}"`);
         emit({ stage: "synthesizing", chunk: i + 1, totalChunks: pauseSegments.length, message: `Generating voice, ${i + 1} of ${pauseSegments.length}...` });
         const segBuf = await synthesizeChunkWithRetry(voiceId, seg.text, modelId, voiceSettings);
+        if (i === 0) console.log(`[AUDIO STATS] ElevenLabs channel mode: ${mp3ChannelMode(segBuf)} (silence is mono; must match)`);
         audioBuffers.push(segBuf);
         if (seg.pauseType) {
           audioBuffers.push(await generateSilenceBuffer(pauseDurations[i]));
