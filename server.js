@@ -19,7 +19,8 @@ const { handleFacebookCallback } = require("./facebookAuth");
 const { handleTikTokStart, handleTikTokCallback, handleTikTokStatus } = require("./tiktokAuth");
 const { classifyPrompt } = require("./safety/topicClassifier");
 const { llmIntentCheck } = require("./safety/intentClassifier");
-const { parseCookies, computeDeviceFingerprint, enforceDeviceCap, shouldEnforceDeviceCap, buildCreatorGrant, buildPlanStatus, PLAN_STATUS_COLUMNS, appendAuditLog } = require("./creatorAccess");
+const { parseCookies, buildCreatorGrant, buildPlanStatus, PLAN_STATUS_COLUMNS, appendAuditLog } = require("./creatorAccess");
+const deviceLimit = require("./lib/deviceLimit");
 const { goalLabelForProgram, assessmentTypeForProgram, questionsForType } = require("./lib/goalLabels");
 const { computeStreaks, buildHeatmap, shouldOfferReassessment } = require("./lib/streaks");
 const { STEM, ANSWER_SCALE, ATTRIBUTION, itemsForInstrument, scoreAssessment, severityBand } = require("./lib/clinicalAssessments");
@@ -65,7 +66,16 @@ const stripeClient = stripe(process.env.STRIPE_SECRET_KEY);
 const STRIPE_PRICE_PREMIUM_ANNUAL = process.env.STRIPE_PRICE_PREMIUM_ANNUAL || "price_1Trjhu20DZybuAfdynOedTqC";
 const STRIPE_PRICE_PRO_ANNUAL     = process.env.STRIPE_PRICE_PRO_ANNUAL     || "price_1Trji020DZybuAfd9zBo0xk1";
 
-app.use(cors());
+// origin: true reflects the caller's origin (same reach as the old "*", which
+// also covers white-label domains) and credentials: true lets the device_id
+// cookie round-trip as the fallback device identity. No route authenticates by
+// cookie, so allowing credentials grants no ambient authority.
+// Any new custom header a browser client sends must be added here.
+app.use(cors({
+  origin: true,
+  credentials: true,
+  allowedHeaders: ["Authorization", "Content-Type", "X-Device-Id", "Range", "X-Admin-Key", "sentry-trace", "baggage"],
+}));
 // Raw-body parsing for Stripe must run BEFORE the global JSON parser.
 // body-parser skips re-parsing once req._body is set, so registering
 // express.raw() here for the webhook path guarantees constructEvent()
@@ -81,6 +91,64 @@ async function requireAuth(req, res, next) {
   if (error || !user) return res.status(401).json({ success: false, error: "Unauthorized" });
   req.user = user;
   next();
+}
+
+// ─── DEVICE LIMIT ─────────────────────────────────────────────────────────────
+// See lib/deviceLimit.js. DEVICE_LIMIT_ENFORCE=true blocks; anything else is
+// log-only: devices register, and would-be blocks are written to audit_log as
+// events with details.enforced=false, but nobody is refused.
+function deviceLimitEnforced() {
+  return process.env.DEVICE_LIMIT_ENFORCE === "true";
+}
+
+// Guests (anonymous Supabase users, no email) are out of scope. The admin is
+// skipped because the app never calls /auth/verify for the admin account, so
+// the admin would never have a registered device.
+function deviceLimitApplies(user) {
+  if (!user?.email) return false;
+  if (process.env.ADMIN_EMAIL && user.email === process.env.ADMIN_EMAIL) return false;
+  return true;
+}
+
+function auditDevice(event, user, details) {
+  appendAuditLog(supabase, event, user.email, user.id, user.email, details)
+    .catch((e) => console.error(`[device] audit_log ${event}:`, e.message));
+}
+
+// Mount after requireAuth on routes that cost money. A valid JWT keeps working
+// after a device is removed, so without this, removing a device is cosmetic.
+// Fails open on database errors (logged): a lockout is worse than a missed check.
+async function requireDevice(req, res, next) {
+  if (!deviceLimitApplies(req.user)) return next();
+  const { deviceId } = deviceLimit.resolveDeviceId(req, parseCookies(req.headers.cookie));
+  let verdict;
+  try {
+    const row = deviceId ? await deviceLimit.findDevice(supabase, req.user.id, deviceId) : null;
+    verdict = deviceLimit.decideDeviceAccess(row);
+    if (verdict === "ok") {
+      deviceLimit.touchDevice(supabase, req.user.id, deviceId, req.headers["user-agent"])
+        .catch((e) => console.error("[device] touch:", e.message));
+      return next();
+    }
+  } catch (err) {
+    console.error("[device] requireDevice failed open:", err.message);
+    return next();
+  }
+  const enforced = deviceLimitEnforced();
+  auditDevice("device.revoked_request_blocked", req.user, {
+    enforced, reason: verdict, path: req.path, device_id: deviceId,
+  });
+  if (!enforced) return next();
+  if (verdict === "revoked") {
+    return res.status(401).json({
+      success: false, error: "device_revoked", code: "device_revoked",
+      message: "This device was removed from your account.",
+    });
+  }
+  return res.status(401).json({
+    success: false, error: "device_unregistered", code: "device_unregistered",
+    message: "This device needs to be confirmed before you continue.",
+  });
 }
 
 async function requireAdmin(req, res, next) {
@@ -736,7 +804,7 @@ app.post("/verify-payment", async (req, res) => {
   }
 });
 
-app.post("/generate-session", requireAuth, generateLimiter, async (req, res) => {
+app.post("/generate-session", requireAuth, requireDevice, generateLimiter, async (req, res) => {
   const { name: rawName, goal: rawGoal, program: rawProgram, voice, background, length, style, personalization, fears, motivation, idealLife, deepQ1, deepQ2, deepQ3, deepQ4, affirmationStyle, backgroundIntensity, pace, delivery, free_text_intent } = req.body;
   const isFastEntry = !!free_text_intent;
   const name = (rawName || "").trim() || (isFastEntry ? "there" : rawName);
@@ -1351,7 +1419,7 @@ app.post("/generate-session", requireAuth, generateLimiter, async (req, res) => 
 
 // Test endpoint — generates script only, no TTS, no Supabase write. Used to verify
 // script length and structure before spending ElevenLabs credits.
-app.post("/sessions/test-script", requireAuth, async (req, res) => {
+app.post("/sessions/test-script", requireAuth, requireDevice, async (req, res) => {
   const { name, goal, program, voice, background, length, style, personalization, fears, motivation, idealLife, deepQ1, deepQ2, deepQ3, deepQ4, affirmationStyle, backgroundIntensity } = req.body;
   if (!name || !goal || !program) return res.status(400).json({ success: false, error: "Name, goal, and program are required." });
   const mins = parseInt(length) || 5;
@@ -2395,6 +2463,69 @@ Pick the technique most suited to the program (${program}), style (${style || "G
 // ─── AUTH VERIFY ─────────────────────────────────────────────────────────────
 // Verifies a Supabase JWT and returns the user's plan + subscription status.
 // For creator accounts: enforces device cap via httpOnly cookie fingerprint.
+// Registers or refreshes this device. Returns true if it sent the 409.
+// Known device: refresh. New device under the limit: register. New device at
+// the limit: don't register; 409 with the active devices when enforcing, else
+// log only. Database errors fail open (logged), as in requireDevice.
+async function checkDeviceOnVerify(req, res) {
+  const cookies = parseCookies(req.headers.cookie);
+  let { deviceId } = deviceLimit.resolveDeviceId(req, cookies);
+  if (!deviceId) deviceId = randomUUID();
+  res.locals.deviceId = deviceId; // returned so the app can keep it in localStorage
+  res.cookie("device_id", deviceId, {
+    httpOnly: true,
+    secure:   true,
+    sameSite: "None",
+    maxAge:   365 * 24 * 60 * 60 * 1000,
+  });
+
+  const ua = req.headers["user-agent"];
+  try {
+    // Read separately from the plan-status select, so plan status still works
+    // if this column (migration 012) hasn't been added yet.
+    const { data: limitRow, error: limitErr } = await supabase
+      .from("user_profiles")
+      .select("device_limit_override")
+      .eq("user_id", req.user.id)
+      .maybeSingle();
+    if (limitErr) throw new Error(`user_profiles: ${limitErr.message}`);
+    const limit = deviceLimit.effectiveDeviceLimit(limitRow);
+    const [existing, active] = await Promise.all([
+      deviceLimit.findDevice(supabase, req.user.id, deviceId),
+      deviceLimit.listActiveDevices(supabase, req.user.id),
+    ]);
+    const decision = deviceLimit.decideRegistration({ existing, activeCount: active.length, limit });
+
+    if (decision === "known") {
+      await deviceLimit.touchDevice(supabase, req.user.id, deviceId, ua);
+      return false;
+    }
+    if (decision === "register") {
+      await deviceLimit.registerDevice(supabase, req.user.id, deviceId, ua);
+      auditDevice("device.added", req.user, {
+        device_id: deviceId, label: deviceLimit.describeUserAgent(ua).label, active_before: active.length, limit,
+      });
+      return false;
+    }
+
+    const enforced = deviceLimitEnforced();
+    auditDevice("device.limit_hit", req.user, { enforced, device_id: deviceId, active: active.length, limit });
+    if (!enforced) return false;
+    res.status(409).json({
+      success: false,
+      error:   "device_limit_reached",
+      code:    "device_limit_reached",
+      limit,
+      message: `Your account is signed in on ${deviceLimit.describeLimit(limit)}. Remove one to use this device.`,
+      devices: active.map((row) => deviceLimit.publicDevice(row, deviceId)),
+    });
+    return true;
+  } catch (err) {
+    console.error("[device] verify check failed open:", err.message);
+    return false;
+  }
+}
+
 app.post("/auth/verify", requireAuth, async (req, res) => {
   try {
     const { data: profile } = await supabase
@@ -2403,37 +2534,89 @@ app.post("/auth/verify", requireAuth, async (req, res) => {
       .eq("user_id", req.user.id)
       .single();
 
-    // Device cap enforcement — only for capped creator grants (influencer/
-    // creator accounts). Uncapped grants (org/clinic/pilot — see
-    // shouldEnforceDeviceCap) skip this whole block, including the device_id
-    // cookie write: no device-related friction of any kind for those.
-    if (shouldEnforceDeviceCap(profile)) {
-      const cookies  = parseCookies(req.headers.cookie);
-      const deviceId = cookies["device_id"] || randomUUID();
-      res.cookie("device_id", deviceId, {
-        httpOnly: true,
-        secure:   true,
-        sameSite: "None",
-        maxAge:   365 * 24 * 60 * 60 * 1000,
-      });
-      const fingerprint = computeDeviceFingerprint(req, deviceId);
-      try {
-        await enforceDeviceCap(supabase, req.user.id, fingerprint, profile.creator_access_device_cap);
-      } catch (capErr) {
-        if (capErr.code === "DEVICE_CAP_EXCEEDED") {
-          return res.status(403).json({
-            success: false,
-            error:   "device_cap_exceeded",
-            message: "This creator account has reached its device limit. Contact support to adjust.",
-          });
-        }
-        throw capErr;
-      }
+    // Device limit (lib/deviceLimit.js): every signed-in account, not guests.
+    let deviceId = null;
+    if (deviceLimitApplies(req.user)) {
+      const blocked = await checkDeviceOnVerify(req, res);
+      if (blocked) return; // 409 already sent
+      deviceId = res.locals.deviceId;
     }
 
-    res.json(buildPlanStatus(req.user, profile));
+    res.json({ ...buildPlanStatus(req.user, profile), device_id: deviceId });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ─── ACCOUNT DEVICES ──────────────────────────────────────────────────────────
+// Deliberately requireAuth only, not requireDevice: a device turned away at the
+// limit must be able to list devices and remove one.
+const SUPPORT_EMAIL = "support@mindtranceformapp.com";
+
+// GET /account/devices — the account's active devices, current one flagged.
+app.get("/account/devices", requireAuth, async (req, res) => {
+  if (!req.user.email) return res.status(403).json({ success: false, error: "account_required" });
+  try {
+    const { deviceId } = deviceLimit.resolveDeviceId(req, parseCookies(req.headers.cookie));
+    const [{ data: limitRow }, rows, removals] = await Promise.all([
+      supabase.from("user_profiles").select("device_limit_override").eq("user_id", req.user.id).maybeSingle(),
+      deviceLimit.listActiveDevices(supabase, req.user.id),
+      deviceLimit.countRecentRemovals(supabase, req.user.id),
+    ]);
+    res.json({
+      success: true,
+      limit: deviceLimit.effectiveDeviceLimit(limitRow),
+      removals_remaining: Math.max(0, deviceLimit.REMOVAL_LIMIT - removals),
+      devices: rows.map((row) => deviceLimit.publicDevice(row, deviceId)),
+    });
+  } catch (err) {
+    console.error("[account/devices] list:", err.message);
+    res.status(500).json({ success: false, error: "server_error", message: "Couldn't load your devices. Please try again." });
+  }
+});
+
+// DELETE /account/devices/:id — revoke one device (user_devices.id).
+// At most REMOVAL_LIMIT per REMOVAL_WINDOW_DAYS, so two people can't keep
+// swapping one slot.
+app.delete("/account/devices/:id", requireAuth, async (req, res) => {
+  if (!req.user.email) return res.status(403).json({ success: false, error: "account_required" });
+  if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) {
+    return res.status(404).json({ success: false, error: "not_found", message: "That device isn't on your account." });
+  }
+  try {
+    const removals = await deviceLimit.countRecentRemovals(supabase, req.user.id);
+    if (!deviceLimit.canRemoveDevice(removals)) {
+      return res.status(429).json({
+        success: false,
+        error:   "device_removal_limit",
+        code:    "device_removal_limit",
+        message: `You've removed ${deviceLimit.REMOVAL_LIMIT} devices in the last ${deviceLimit.REMOVAL_WINDOW_DAYS} days, which is the most we allow. Email ${SUPPORT_EMAIL} and we'll sort it out.`,
+        support_email: SUPPORT_EMAIL,
+      });
+    }
+    const { data: removed, error } = await supabase
+      .from("user_devices")
+      .update({ revoked_at: new Date().toISOString() })
+      .eq("id", req.params.id)
+      .eq("user_id", req.user.id)
+      .is("revoked_at", null)
+      .select("id, device_id, device_label");
+    if (error) throw new Error(error.message);
+    if (!removed?.length) {
+      return res.status(404).json({ success: false, error: "not_found", message: "That device isn't on your account." });
+    }
+    const { deviceId } = deviceLimit.resolveDeviceId(req, parseCookies(req.headers.cookie));
+    // Awaited, not fire-and-forget: this row is what the removal limit counts.
+    await appendAuditLog(supabase, "device.removed", req.user.email, req.user.id, req.user.email, {
+      device_row_id: removed[0].id,
+      device_id:     removed[0].device_id,
+      label:         removed[0].device_label,
+      removed_from:  deviceId,
+    });
+    res.json({ success: true, removals_remaining: Math.max(0, deviceLimit.REMOVAL_LIMIT - removals - 1) });
+  } catch (err) {
+    console.error("[account/devices] delete:", err.message);
+    res.status(500).json({ success: false, error: "server_error", message: "Couldn't remove that device. Please try again." });
   }
 });
 

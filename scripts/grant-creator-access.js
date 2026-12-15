@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 // Usage: node scripts/grant-creator-access.js <email> [tier=pro] [cap=5] [days=90] [notes...]
 //
+// RETIRED 2026-12-15: the cap argument is stored for the record but nothing
+// enforces it. Every signed-in account gets 3 devices, or user_profiles.
+// device_limit_override; set that with scripts/set-device-limit.js.
+//
 // cap accepts the literal string "none" to store NULL (uncapped) — that's
 // the right value for org/clinic/pilot/partner grants (Atlanta Rehab, NGHS,
 // Cohen, Headstrong, Boulder Crest, the AL/Young pilot): there's no support
@@ -81,15 +85,9 @@ async function main() {
   });
 
   console.log(`✓ Granted ${tier} creator access to ${email}`);
-  if (deviceCap) {
-    console.log(`  Device cap : ${deviceCap} devices`);
-    console.log(`               Active creator grants enforce this at /auth/verify — a person signing in`);
-    console.log(`               from more than ${deviceCap} device(s) in a 30-day window sees a 403 telling`);
-    console.log(`               them to contact support. That warning is here because this exact behaviour`);
-    console.log(`               caused the 2026-09-01 App Review 403, and nobody saw it coming.`);
-  } else {
-    console.log(`  Device cap : none (org/pilot grant)`);
-  }
+  console.log(`  Devices    : the account-wide limit applies (3 unless overridden). The cap`);
+  console.log(`               argument is no longer enforced; to change the limit, run`);
+  console.log(`               node scripts/set-device-limit.js ${email} <n|none>`);
   console.log(`  Expires    : ${expiresAt}`);
   if (notes) console.log(`  Notes      : ${notes}`);
 }
