@@ -6,9 +6,10 @@
 // Inserts a pilot_cohorts row (migrations/011_pilot_cohorts.sql). Participants
 // then redeem <code> in the app (POST /pilot/redeem) for <days> of comped Pro.
 //
-// Device cap defaults to none (uncapped) here, unlike grant-creator-access.js:
-// pilots are org grants with no support desk behind a device-cap 403 — see
-// shouldEnforceDeviceCap in creatorAccess.js.
+// RETIRED 2026-12-15: the cap argument is stored on the cohort for the record
+// but nothing enforces it. Every signed-in account, pilots included, gets 3
+// devices unless user_profiles.device_limit_override is set
+// (scripts/set-device-limit.js).
 //
 // --sponsor is an organisation label only. Never put sponsor staff names or
 // contact details here — pilot_cohorts holds no personal data.
@@ -123,7 +124,7 @@ async function main() {
   console.log(`  Name       : ${cohort.name}${cohort.sponsor_label ? ` — ${cohort.sponsor_label}` : ""}`);
   console.log(`  Seats      : ${cohort.seat_limit}`);
   console.log(`  Access     : ${cohort.access_days} days of Pro from redemption`);
-  console.log(`  Device cap : ${cohort.device_cap ?? "none (uncapped)"}`);
+  console.log(`  Devices    : account-wide limit of 3 per participant (cap argument not enforced)`);
   console.log(`  Window     : ${cohort.starts_at} → ${cohort.ends_at || "open-ended"}`);
   console.log(`  Report     : GET /admin/reporting/pilot/${cohort.code}/report.html`);
 

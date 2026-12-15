@@ -3,7 +3,7 @@
 // No external dependencies — uses Node.js built-in assert.
 
 const assert = require("assert");
-const { isEntitledToPro, parseCookies, computeDeviceFingerprint, effectivePlan, shouldEnforceDeviceCap } = require("../creatorAccess");
+const { isEntitledToPro, parseCookies, effectivePlan } = require("../creatorAccess");
 
 let passed = 0;
 let failed = 0;
@@ -85,15 +85,6 @@ test("parses multiple cookies", () => {
   assert.strictEqual(result["other"], "1");
 });
 
-console.log("\ncomputeDeviceFingerprint");
-
-test("is deterministic with same inputs", () => {
-  const req = { headers: { "user-agent": "TestUA/1.0", "accept-language": "en-US", "x-forwarded-for": "1.2.3.4" }, ip: "" };
-  const f1 = computeDeviceFingerprint(req, "cookie-abc");
-  const f2 = computeDeviceFingerprint(req, "cookie-abc");
-  assert.strictEqual(f1, f2);
-});
-
 console.log("\neffectivePlan");
 
 test("no profile -> null", () => {
@@ -141,43 +132,6 @@ test("unknown/garbage creator_access_tier with an active grant -> pro, not the r
   assert.strictEqual(
     effectivePlan({ plan: null, is_subscriber: false, creator_access_active: true, creator_access_tier: "legacy_vip_v2", creator_access_expires_at: null }),
     "pro"
-  );
-});
-
-console.log("\nshouldEnforceDeviceCap");
-
-test("subscriber -> false — paying subscribers never hit device-cap logic", () => {
-  assert.strictEqual(
-    shouldEnforceDeviceCap({ is_subscriber: true, creator_access_active: true, creator_access_device_cap: 5 }),
-    false
-  );
-});
-
-test("creator_access_active: false -> false", () => {
-  assert.strictEqual(
-    shouldEnforceDeviceCap({ is_subscriber: false, creator_access_active: false, creator_access_device_cap: 5 }),
-    false
-  );
-});
-
-test("active with cap null -> false — the uncapped org/pilot/clinic case", () => {
-  assert.strictEqual(
-    shouldEnforceDeviceCap({ is_subscriber: false, creator_access_active: true, creator_access_device_cap: null }),
-    false
-  );
-});
-
-test("active with cap 0 -> false", () => {
-  assert.strictEqual(
-    shouldEnforceDeviceCap({ is_subscriber: false, creator_access_active: true, creator_access_device_cap: 0 }),
-    false
-  );
-});
-
-test("active with cap 5 -> true — the capped influencer/creator case", () => {
-  assert.strictEqual(
-    shouldEnforceDeviceCap({ is_subscriber: false, creator_access_active: true, creator_access_device_cap: 5 }),
-    true
   );
 });
 

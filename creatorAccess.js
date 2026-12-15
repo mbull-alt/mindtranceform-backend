@@ -1,5 +1,3 @@
-const crypto = require("crypto");
-
 // Returns true if the user profile entitles access to Pro features.
 // Checks paying subscriber first, then active creator grant with expiry.
 function isEntitledToPro(profile) {
@@ -29,8 +27,11 @@ function effectivePlan(profile) {
 }
 
 // The user_profiles columns for a creator grant. Single source for every grant
-// path — scripts/grant-creator-access.js and POST /pilot/redeem. deviceCap
-// null = uncapped (see shouldEnforceDeviceCap).
+// path — scripts/grant-creator-access.js and POST /pilot/redeem.
+// creator_access_device_cap is retired (2026-12-15): nothing enforces it. The
+// device limit is user_profiles.device_limit_override, else 3 (see
+// lib/deviceLimit.js and scripts/set-device-limit.js). It is still written so
+// grant history keeps the requested value.
 function buildCreatorGrant({ tier = "pro", days, deviceCap, notes = null, now = new Date() }) {
   return {
     creator_access_tier:       tier,
@@ -81,74 +82,6 @@ function parseCookies(cookieHeader) {
   return cookies;
 }
 
-// SHA-256 fingerprint of stable request signals.
-// IP /24 tolerates CGNAT drift within the same household.
-function computeDeviceFingerprint(req, deviceIdCookie) {
-  const ua       = req.headers["user-agent"]       || "";
-  const lang     = req.headers["accept-language"]   || "";
-  const deviceId = deviceIdCookie                   || "";
-  const rawIp    = (req.headers["x-forwarded-for"]  || req.ip || "").split(",")[0].trim();
-  const ip24     = rawIp.split(".").slice(0, 3).join(".");
-  return crypto.createHash("sha256").update(`${ua}|${lang}|${deviceId}|${ip24}`).digest("hex");
-}
-
-// Device cap exists to limit login sharing on influencer/creator grants.
-// Org, clinic and pilot grants are uncapped: creator_access_device_cap IS NULL.
-// Decided 2026-09-03, after the 2026-09-01 App Review 403 — a cap of 2 locked
-// a reviewer out on their second device, with no support-desk device-release
-// procedure behind the resulting "contact support" message.
-function shouldEnforceDeviceCap(profile) {
-  if (!profile) return false;
-  if (profile.is_subscriber) return false;
-  if (!profile.creator_access_active) return false;
-  const cap = profile.creator_access_device_cap;
-  return typeof cap === "number" && cap > 0;
-}
-
-// Enforces the per-creator device cap. Only ever called when
-// shouldEnforceDeviceCap(profile) is true, so deviceCap is always a real
-// positive number here — no fallback needed. Known devices (seen in last 30
-// days, not revoked) are refreshed and allowed; new devices are counted, and
-// if count >= cap, throws DEVICE_CAP_EXCEEDED.
-async function enforceDeviceCap(supabase, userId, fingerprint, deviceCap) {
-  const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-
-  const { data: existing } = await supabase
-    .from("user_devices")
-    .select("fingerprint")
-    .eq("user_id", userId)
-    .eq("fingerprint", fingerprint)
-    .is("revoked_at", null)
-    .gte("last_seen_at", since)
-    .maybeSingle();
-
-  if (existing) {
-    await supabase
-      .from("user_devices")
-      .update({ last_seen_at: new Date().toISOString() })
-      .eq("user_id", userId)
-      .eq("fingerprint", fingerprint);
-    return;
-  }
-
-  const { data: active } = await supabase
-    .from("user_devices")
-    .select("fingerprint")
-    .eq("user_id", userId)
-    .is("revoked_at", null)
-    .gte("last_seen_at", since);
-
-  if ((active?.length || 0) >= deviceCap) {
-    const err = new Error("Device cap exceeded");
-    err.code = "DEVICE_CAP_EXCEEDED";
-    throw err;
-  }
-
-  await supabase
-    .from("user_devices")
-    .insert({ user_id: userId, fingerprint, last_seen_at: new Date().toISOString() });
-}
-
 async function appendAuditLog(supabase, event, actorEmail, targetUserId, targetEmail, details) {
   await supabase.from("audit_log").insert({
     event,
@@ -162,9 +95,6 @@ async function appendAuditLog(supabase, event, actorEmail, targetUserId, targetE
 module.exports = {
   isEntitledToPro,
   parseCookies,
-  computeDeviceFingerprint,
-  enforceDeviceCap,
-  shouldEnforceDeviceCap,
   appendAuditLog,
   effectivePlan,
   buildCreatorGrant,
