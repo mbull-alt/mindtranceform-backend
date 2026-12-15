@@ -1451,19 +1451,49 @@ const PREVIEW_SETTINGS = {
   voice_settings: { stability: 0.40, similarity_boost: 0.80, style: 0.20, use_speaker_boost: true, speed: 0.82 },
 };
 
+// The preview text and settings are fixed, so each voice's preview is the same
+// audio every time. Cache it per voice ID for the life of the process: at most
+// one ElevenLabs call per voice per deploy, however many people press preview.
+const previewAudioCache = new Map(); // voiceId -> Buffer
+const previewInFlight = new Map();   // voiceId -> Promise<Buffer>
+
+async function getPreviewAudio(voiceId) {
+  if (previewAudioCache.has(voiceId)) return previewAudioCache.get(voiceId);
+  if (previewInFlight.has(voiceId)) return previewInFlight.get(voiceId);
+  const p = axios.post(
+    `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`,
+    { text: PREVIEW_TEXT, ...PREVIEW_SETTINGS },
+    { headers: { "xi-api-key": process.env.ELEVENLABS_API_KEY, "Content-Type": "application/json" }, responseType: "arraybuffer" }
+  ).then((r) => {
+    const buf = Buffer.from(r.data);
+    previewAudioCache.set(voiceId, buf);
+    return buf;
+  }).finally(() => previewInFlight.delete(voiceId));
+  previewInFlight.set(voiceId, p);
+  return p;
+}
+
+// Unauthenticated, so bound it per IP. Generous: a user auditioning every voice
+// a few times stays well under it. Note: without `trust proxy`, req.ip is the
+// Render proxy's address, which makes this closer to a global limit; the cache
+// above is what actually bounds ElevenLabs spend.
+const previewVoiceLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, error: "rate_limited", message: "Too many previews. Please try again in a few minutes." },
+});
+
 // GET /preview-voice/:voiceName — returns audio/mpeg stream (used by the app)
-app.get("/preview-voice/:voiceName", async (req, res) => {
+app.get("/preview-voice/:voiceName", previewVoiceLimiter, async (req, res) => {
   const voiceId = VOICE_MAP[req.params.voiceName];
   if (!voiceId) return res.status(400).json({ error: "Unknown voice" });
   try {
-    const r = await axios.post(
-      `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`,
-      { text: PREVIEW_TEXT, ...PREVIEW_SETTINGS },
-      { headers: { "xi-api-key": process.env.ELEVENLABS_API_KEY, "Content-Type": "application/json" }, responseType: "arraybuffer" }
-    );
+    const buf = await getPreviewAudio(voiceId);
     res.set("Content-Type", "audio/mpeg");
     res.set("Cache-Control", "public, max-age=86400");
-    res.send(Buffer.from(r.data));
+    res.send(buf);
   } catch (err) {
     const status = err?.response?.status || 500;
     res.status(status).json({ error: "Preview unavailable" });
@@ -1471,37 +1501,16 @@ app.get("/preview-voice/:voiceName", async (req, res) => {
 });
 
 // POST /preview-voice — takes { voice } in body, returns { audioBase64 }
-app.post("/preview-voice", async (req, res) => {
+app.post("/preview-voice", previewVoiceLimiter, async (req, res) => {
   const { voice } = req.body || {};
   const voiceId = VOICE_MAP[voice];
   if (!voiceId) return res.status(400).json({ success: false, error: "Unknown voice" });
   try {
-    const r = await axios.post(
-      `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`,
-      { text: PREVIEW_TEXT, ...PREVIEW_SETTINGS },
-      { headers: { "xi-api-key": process.env.ELEVENLABS_API_KEY, "Content-Type": "application/json" }, responseType: "arraybuffer" }
-    );
-    res.json({ success: true, audioBase64: Buffer.from(r.data).toString("base64") });
+    const buf = await getPreviewAudio(voiceId);
+    res.json({ success: true, audioBase64: buf.toString("base64") });
   } catch (err) {
     const status = err?.response?.status || 500;
     res.status(status).json({ success: false, error: "Preview unavailable" });
-  }
-});
-
-app.get("/test-elevenlabs", async (_req, res) => {
-  const key = process.env.ELEVENLABS_API_KEY;
-  if (!key) return res.json({ ok: false, error: "ELEVENLABS_API_KEY is not set" });
-  try {
-    const r = await axios.post(
-      "https://api.elevenlabs.io/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM",
-      { text: "Test.", model_id: "eleven_multilingual_v2", voice_settings: { stability: 0.40, similarity_boost: 0.80, style: 0.20, use_speaker_boost: true, speed: 0.82 } },
-      { headers: { "xi-api-key": key, "Content-Type": "application/json" }, responseType: "arraybuffer" }
-    );
-    res.json({ ok: true, keyPrefix: key.slice(0, 10) + "...", bytesReceived: r.data.byteLength });
-  } catch (err) {
-    const status = err?.response?.status;
-    const body = err?.response?.data ? Buffer.from(err.response.data).toString("utf8") : err.message;
-    res.json({ ok: false, keyPrefix: key.slice(0, 10) + "...", status, error: body });
   }
 });
 
