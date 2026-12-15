@@ -56,15 +56,24 @@ const stripeClient = stripe(process.env.STRIPE_SECRET_KEY);
 const STRIPE_PRICE_PREMIUM_ANNUAL = process.env.STRIPE_PRICE_PREMIUM_ANNUAL || "price_1Trjhu20DZybuAfdynOedTqC";
 const STRIPE_PRICE_PRO_ANNUAL     = process.env.STRIPE_PRICE_PRO_ANNUAL     || "price_1Trji020DZybuAfd9zBo0xk1";
 
-// origin: true reflects the caller's origin (same reach as the old "*", which
-// also covers white-label domains) and credentials: true lets the device_id
-// cookie round-trip as the fallback device identity. No route authenticates by
-// cookie, so allowing credentials grants no ambient authority.
-// Any new custom header a browser client sends must be added here.
-app.use(cors({
-  origin: true,
-  credentials: true,
-  allowedHeaders: ["Authorization", "Content-Type", "X-Device-Id", "Range", "X-Admin-Key", "sentry-trace", "baggage"],
+// CORS. Credentials (the device_id cookie, the fallback device identity) are
+// allowed only for an allowlist of known app origins. Every other origin,
+// white-label custom domains included, gets the original "*" with no
+// credentials: it keeps working, it just never sees the cookie.
+// Add origins with CORS_CREDENTIAL_ORIGINS (comma-separated, exact origins,
+// e.g. http://localhost:5173 for local dev against this backend).
+// Any new custom header a browser client sends must be added to allowedHeaders.
+const CORS_ALLOWED_HEADERS = ["Authorization", "Content-Type", "X-Device-Id", "Range", "X-Admin-Key", "sentry-trace", "baggage"];
+const CREDENTIAL_ORIGINS = new Set(
+  ["https://app.mindtranceformapp.com", APP_URL, ...(process.env.CORS_CREDENTIAL_ORIGINS || "").split(",")]
+    .map((o) => o.trim().replace(/\/+$/, ""))
+    .filter(Boolean)
+);
+app.use(cors((req, cb) => {
+  const origin = req.headers.origin;
+  cb(null, origin && CREDENTIAL_ORIGINS.has(origin)
+    ? { origin, credentials: true, allowedHeaders: CORS_ALLOWED_HEADERS }
+    : { origin: "*", credentials: false, allowedHeaders: CORS_ALLOWED_HEADERS });
 }));
 // Raw-body parsing for Stripe must run BEFORE the global JSON parser.
 // body-parser skips re-parsing once req._body is set, so registering
