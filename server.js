@@ -2499,6 +2499,8 @@ async function checkDeviceOnVerify(req, res) {
       limit,
       message: `Your account is signed in on ${deviceLimit.describeLimit(limit)}. Remove one to use this device.`,
       devices: active.map((row) => deviceLimit.publicDevice(row, deviceId)),
+      // So the app keeps this ID; after a removal its retry registers this same device.
+      device_id: deviceId,
     });
     return true;
   } catch (err) {
