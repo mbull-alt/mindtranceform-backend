@@ -43,6 +43,16 @@ const FROM = "Mind Tranceform <noreply@mindtranceformapp.com>";
 const APP_URL = process.env.APP_URL || "https://app.mindtranceformapp.com";
 
 const app = express();
+
+// Render's proxy appends the visitor's IP as the last X-Forwarded-For entry and
+// does not strip entries the client sent. Trust exactly that one hop, so req.ip
+// is the visitor (what the IP-keyed rate limiters see) and a forged
+// X-Forwarded-For can't pick its own rate-limit bucket. `true` would trust the
+// left-most, client-controlled entry. Override with TRUST_PROXY_HOPS if the hop
+// count turns out different; check with GET /admin/client-ip.
+const TRUST_PROXY_HOPS = Number.parseInt(process.env.TRUST_PROXY_HOPS ?? "1", 10);
+app.set("trust proxy", Number.isInteger(TRUST_PROXY_HOPS) && TRUST_PROXY_HOPS >= 0 ? TRUST_PROXY_HOPS : 1);
+
 const PORT = process.env.PORT || 8080;
 const stripeClient = stripe(process.env.STRIPE_SECRET_KEY);
 
@@ -1474,9 +1484,9 @@ async function getPreviewAudio(voiceId) {
 }
 
 // Unauthenticated, so bound it per IP. Generous: a user auditioning every voice
-// a few times stays well under it. Note: without `trust proxy`, req.ip is the
-// Render proxy's address, which makes this closer to a global limit; the cache
-// above is what actually bounds ElevenLabs spend.
+// a few times stays well under it. Keyed on req.ip, which is the visitor's IP
+// because of the trust proxy setting near the top of this file. The cache above
+// is what actually bounds ElevenLabs spend.
 const previewVoiceLimiter = rateLimit({
   windowMs: 10 * 60 * 1000,
   max: 60,
@@ -3008,6 +3018,12 @@ app.post("/corporate-inquiry", async (req, res) => {
 });
 
 // ─── TESTIMONIALS (removed — table never created; re-add when real data exists) ──
+
+// Shows what the server takes as the caller's IP, to confirm TRUST_PROXY_HOPS
+// on Render: `ip` should be your own public IP, not a Render/Cloudflare address.
+app.get("/admin/client-ip", requireAdmin, (req, res) => {
+  res.json({ ip: req.ip, ips: req.ips, trust_proxy_hops: app.get("trust proxy") });
+});
 
 app.post("/admin/grant-access", requireAdmin, async (req, res) => {
   const { email, plan } = req.body;
