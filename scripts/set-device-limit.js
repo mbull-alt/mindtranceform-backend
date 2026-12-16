@@ -8,7 +8,7 @@
 // many devices, App Review above all (the 2026-09-01 App Review 403 came from
 // a device cap):
 //   node scripts/set-device-limit.js ios-screenshots-test@mindtranceformapp.com 50
-//   node scripts/set-device-limit.js entitlement-test@mindtranceformapp.com 50
+//   node scripts/set-device-limit.js mbull+entitlement@mindtranceformapp.com 50
 
 const path = require("path");
 require("dotenv").config({ path: path.join(__dirname, "../.env") });
