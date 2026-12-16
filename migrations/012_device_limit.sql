@@ -17,7 +17,7 @@ order by email;
 -- The two App Review accounts that get an override of 50. Expect 2 rows.
 select user_id, email
 from user_profiles
-where email in ('ios-screenshots-test@mindtranceformapp.com', 'entitlement-test@mindtranceformapp.com');
+where email in ('ios-screenshots-test@mindtranceformapp.com', 'mbull+entitlement@mindtranceformapp.com');
 
 -- Existing user_devices rows (fingerprint-only, from the creator cap). These
 -- can't be matched to a device ID, so the new code ignores them.
@@ -59,7 +59,7 @@ where creator_access_active = true
 -- DEVICE_LIMIT_ENFORCE=true.
 update user_profiles
 set device_limit_override = 50
-where email in ('ios-screenshots-test@mindtranceformapp.com', 'entitlement-test@mindtranceformapp.com');
+where email in ('ios-screenshots-test@mindtranceformapp.com', 'mbull+entitlement@mindtranceformapp.com');
 
 commit;
 
